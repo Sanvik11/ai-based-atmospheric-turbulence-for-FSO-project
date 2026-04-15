@@ -1,0 +1,303 @@
+(() => {
+  const el = (id) => document.getElementById(id);
+
+  const offsets = { temp: 0, wind: 0, hum: 0 };
+  let historyCn2 = [];
+  let historyBer = [];
+  let lastRegime = null;
+  const maxHist = 32;
+  let optunaMeta = null;
+  let sliderTimer = null;
+
+  const chartDefaults = {
+    responsive: true,
+    maintainAspectRatio: false,
+    animation: false,
+    interaction: { mode: "index", intersect: false },
+    elements: {
+      line: { borderWidth: 2, tension: 0.28 },
+      point: { radius: 0, hitRadius: 6, hoverRadius: 4 },
+    },
+    plugins: {
+      legend: { labels: { color: "#94a3c8", font: { size: 11 } } },
+    },
+  };
+
+  const chartHist = {
+    type: "line",
+    data: {
+      labels: [],
+      datasets: [
+        {
+          label: "Cn² (×10⁻¹⁵)",
+          data: [],
+          borderColor: "#5eead4",
+          backgroundColor: "rgba(94,234,212,0.12)",
+          fill: true,
+        },
+        {
+          label: "BER (×10⁻⁴)",
+          data: [],
+          borderColor: "#c4b5fd",
+          yAxisID: "y1",
+        },
+      ],
+    },
+    options: {
+      ...chartDefaults,
+      scales: {
+        x: { ticks: { color: "#94a3c8", maxTicksLimit: 10 }, grid: { color: "rgba(255,255,255,0.04)" } },
+        y: { ticks: { color: "#94a3c8" }, grid: { color: "rgba(255,255,255,0.06)" } },
+        y1: {
+          position: "right",
+          ticks: { color: "#c4b5fd" },
+          grid: { drawOnChartArea: false },
+        },
+      },
+    },
+  };
+
+  const chartFc = {
+    type: "line",
+    data: {
+      labels: [],
+      datasets: [
+        {
+          label: "Cn² horizon",
+          data: [],
+          borderColor: "#fdba74",
+          backgroundColor: "rgba(253,186,116,0.12)",
+          fill: true,
+        },
+      ],
+    },
+    options: {
+      ...chartDefaults,
+      scales: {
+        x: { ticks: { color: "#94a3c8" }, grid: { color: "rgba(255,255,255,0.04)" } },
+        y: { ticks: { color: "#94a3c8" }, grid: { color: "rgba(255,255,255,0.06)" } },
+      },
+    },
+  };
+
+  let hChart;
+  let fChart;
+
+  function pushAlert(msg) {
+    const box = el("alertLog");
+    const line = document.createElement("div");
+    const t = new Date().toISOString().split("T")[1].slice(0, 8);
+    line.textContent = `[${t}] ${msg}`;
+    box.prepend(line);
+    while (box.children.length > 24) box.removeChild(box.lastChild);
+  }
+
+  function applyOffsets(sensors) {
+    return {
+      temp_C: sensors.temp_C + offsets.temp,
+      wind_m_s: Math.max(0, sensors.wind_m_s + offsets.wind),
+      humidity_pct: Math.min(99, Math.max(5, sensors.humidity_pct + offsets.hum)),
+      pressure_hPa: sensors.pressure_hPa,
+    };
+  }
+
+  function fmtSci(x) {
+    if (x === 0) return "0";
+    const exp = Math.floor(Math.log10(Math.abs(x)));
+    const mant = x / Math.pow(10, exp);
+    return `${mant.toFixed(2)}×10^${exp}`;
+  }
+
+  function fmtNum(v) {
+    if (typeof v !== "number" || Number.isNaN(v)) return String(v);
+    if (v !== 0 && Math.abs(v) < 0.01) return v.toExponential(1);
+    return Number.isInteger(v) ? String(v) : v.toFixed(3);
+  }
+
+  function fmtOptunaLine() {
+    if (!optunaMeta || optunaMeta.best_val_loss == null) return "Run: python -m model.optuna_train";
+    const p = optunaMeta.params || {};
+    const bits = Object.entries(p)
+      .slice(0, 5)
+      .map(([k, v]) => `${k}=${fmtNum(v)}`);
+    return `best val_loss ${Number(optunaMeta.best_val_loss).toExponential(3)} · ${bits.join(" · ")}`;
+  }
+
+  async function loadMeta() {
+    try {
+      const r = await fetch("/api/meta");
+      const j = await r.json();
+      optunaMeta = j.optuna;
+      const badge = el("optiBadge");
+      if (optunaMeta) {
+        badge.textContent = `Optuna: tuned (${optunaMeta.n_trials ?? "?"} trials)`;
+        badge.style.borderColor = "rgba(94, 234, 212, 0.45)";
+      } else {
+        badge.textContent = "Optuna: not run";
+        badge.style.opacity = "0.85";
+      }
+    } catch {
+      el("optiBadge").textContent = "Optuna: offline";
+    }
+  }
+
+  async function fetchState() {
+    const res = await fetch("/api/state");
+    const d = await res.json();
+    const s = applyOffsets(d.sensors);
+
+    el("modelPill").textContent = d.model_loaded ? "Model: LSTM" : "Model: heuristic";
+    el("modelPill").style.color = d.model_loaded ? "#4ade80" : "#fdba74";
+
+    if (d.timestamp) {
+      const short = d.timestamp.replace("T", " ").slice(0, 19);
+      el("clockPill").textContent = short + " UTC";
+    }
+
+    el("sensorGrid").innerHTML = `
+      <div class="sensor-card"><span>Temperature</span><strong>${s.temp_C.toFixed(1)} °C</strong></div>
+      <div class="sensor-card"><span>Wind</span><strong>${s.wind_m_s.toFixed(1)} m/s</strong></div>
+      <div class="sensor-card"><span>Humidity</span><strong>${s.humidity_pct.toFixed(0)} %</strong></div>
+      <div class="sensor-card"><span>Pressure</span><strong>${s.pressure_hPa.toFixed(1)} hPa</strong></div>
+    `;
+
+    const cn2s = d.cn2 * 1e15;
+    historyCn2.push(cn2s);
+    historyBer.push(d.ber * 1e4);
+    if (historyCn2.length > maxHist) historyCn2.shift();
+    if (historyBer.length > maxHist) historyBer.shift();
+
+    el("metrics").innerHTML = `
+      <div class="metric"><div class="label">Cn²</div><div class="value">${fmtSci(d.cn2)}</div></div>
+      <div class="metric"><div class="label">Regime</div><div class="value" style="color:${d.regime.color}">${d.regime.label}</div></div>
+      <div class="metric"><div class="label">Confidence</div><div class="value">${(d.confidence * 100).toFixed(0)}%</div></div>
+      <div class="metric"><div class="label">Horizon</div><div class="value">${d.horizon_seconds}s</div></div>
+    `;
+
+    if (lastRegime !== null && d.regime.label !== lastRegime) {
+      pushAlert(`Regime: ${lastRegime} → ${d.regime.label}`);
+    }
+    lastRegime = d.regime.label;
+
+    el("berCard").innerHTML = `
+      <div class="muted" style="color:#94a3c8;font-size:0.78rem">BER (illustrative)</div>
+      <div class="ber-val">${d.ber.toExponential(2)}</div>
+      <div class="regime" style="background:${d.regime.color}22;color:${d.regime.color}">${d.regime.label}</div>
+    `;
+
+    el("actionList").innerHTML = "";
+    (d.recommendations || []).forEach((r) => {
+      const li = document.createElement("li");
+      li.className = r.priority === "critical" ? "critical" : r.priority === "high" ? "high" : "";
+      li.innerHTML = `<strong>${r.action}</strong> — ${r.detail}`;
+      el("actionList").appendChild(li);
+    });
+
+    el("perfBox").textContent =
+      `${fmtOptunaLine()}\n` +
+      `Runtime: gzip JSON · inference cache per cursor · animations off.\n` +
+      `Forecast conf. ${(d.confidence * 100).toFixed(0)}% · optimized flag: ${d.optimized ? "yes" : "no"}`;
+
+    const labelsH = historyCn2.map((_, i) => `-${historyCn2.length - i - 1}`);
+    chartHist.data.labels = labelsH;
+    chartHist.data.datasets[0].data = historyCn2;
+    chartHist.data.datasets[1].data = historyBer;
+    hChart.update("none");
+
+    const fc = d.forecast || [];
+    chartFc.data.labels = fc.map((p) => `+${p.t_plus_s}s`);
+    chartFc.data.datasets[0].data = fc.map((p) => p.cn2 * 1e15);
+    fChart.update("none");
+
+    el("forecastStrip").innerHTML = fc
+      .map(
+        (p) =>
+          `<div class="fc-chip" style="border-color:${p.color}44"><span>+${p.t_plus_s}s</span><b style="color:${p.color}">${p.label}</b></div>`
+      )
+      .join("");
+  }
+
+  function scheduleFetch() {
+    if (sliderTimer) clearTimeout(sliderTimer);
+    sliderTimer = setTimeout(() => {
+      sliderTimer = null;
+      fetchState();
+    }, 160);
+  }
+
+  function bindSliders() {
+    const map = [
+      ["sTemp", "vTemp", "temp"],
+      ["sWind", "vWind", "wind"],
+      ["sHum", "vHum", "hum"],
+    ];
+    map.forEach(([sid, vid, key]) => {
+      const s = el(sid);
+      const v = el(vid);
+      s.addEventListener("input", () => {
+        offsets[key] = parseFloat(s.value, 10);
+        v.textContent = s.value;
+        scheduleFetch();
+      });
+    });
+  }
+
+  el("btnStep").addEventListener("click", async () => {
+    await fetch("/api/step", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ n: 3 }),
+    });
+    fetchState();
+  });
+
+  async function tick() {
+    try {
+      const response = await fetch("/predict");
+      const data = await response.json();
+      if (data.error) return;
+      const a = data.cn2_actual;
+      const p = data.cn2_predicted;
+      el("cn2Actual").textContent = a.toExponential(4);
+      el("cn2Pred").textContent = p.toExponential(4);
+      el("cn2Delta").textContent = (p - a).toExponential(3);
+      el("realModelBadge").textContent = data.real_model_loaded ? "LSTM 30×7" : "heuristic";
+      el("realModelBadge").style.color = data.real_model_loaded ? "#4ade80" : "#fdba74";
+    } catch {
+      /* offline */
+    }
+  }
+
+  async function sendControl(action, detail, value) {
+    await fetch("/api/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, detail, value }),
+    });
+    pushAlert(`Control: ${action}`);
+  }
+
+  document.addEventListener("DOMContentLoaded", async () => {
+    await loadMeta();
+    const ctxH = el("chartHistory").getContext("2d");
+    const ctxF = el("chartForecast").getContext("2d");
+    hChart = new Chart(ctxH, chartHist);
+    fChart = new Chart(ctxF, chartFc);
+    bindSliders();
+    await fetchState();
+    tick();
+    setInterval(tick, 1000);
+    setInterval(async () => {
+      await fetch("/api/step", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ n: 1 }),
+      });
+      fetchState();
+    }, 4000);
+
+    el("btnPower").addEventListener("click", () => sendControl("tx_power", "+1 dB", 1));
+    el("btnSteer").addEventListener("click", () => sendControl("beam_steer", "tracking hold", null));
+    el("btnFec").addEventListener("click", () => sendControl("fec", "LDPC high", null));
+  });
+})();
